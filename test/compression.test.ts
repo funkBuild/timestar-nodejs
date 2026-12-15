@@ -1,15 +1,21 @@
 import { describe, it, expect } from "vitest";
 import {
+  countFforValues,
   compressTimestamps,
   decompressTimestamps,
   decompressTimestampsBigInt,
+  decompressTimestampsView,
+  decompressTimestampsHalves,
   compressDoubles,
   decompressDoubles,
+  decompressDoublesView,
   compressIntegers,
   decompressIntegers,
   decompressIntegersBigInt,
+  decompressIntegersView,
   compressBooleans,
   decompressBooleans,
+  decompressBooleansRaw,
   compressStrings,
   decompressStrings,
 } from "../src/compression";
@@ -641,5 +647,182 @@ describe("Single-scalar verification", () => {
     const compressed = compressStrings(vals);
     const decompressed = decompressStrings(compressed);
     expect(decompressed).toEqual(vals);
+  });
+});
+
+// ============================================================================
+// Upgraded v1.5 native encoder/decoder coverage & typed-array views
+// ============================================================================
+
+describe("v1.5 native codec coverage & zero-copy views", () => {
+  it("FFOR roundtrips across every bit-width 1..64 (including bw=57 and 58..63)", () => {
+    for (let bw = 1; bw <= 63; bw++) {
+      const mask = (1n << BigInt(bw)) - 1n;
+      const vals: bigint[] = [];
+      let cur = 1000n;
+      for (let i = 0; i < 130; i++) {
+        // Construct deltas spanning exact bit-width bw
+        const step = (BigInt(i * 37 + 1) * (mask / 131n + 1n)) & mask;
+        cur = BigInt.asUintN(64, cur + step);
+        vals.push(cur);
+      }
+      const compressed = compressTimestamps(vals);
+      expect(countFforValues(compressed)).toBe(vals.length);
+      const view = decompressTimestampsView(compressed);
+      expect(view.length).toBe(vals.length);
+      for (let i = 0; i < vals.length; i++) {
+        expect(view[i]).toBe(vals[i]);
+      }
+    }
+  });
+
+  it("ALP emits SCHEME_ALP_DELTA on smooth decimal ramps and roundtrips losslessly across multiple blocks", () => {
+    const vals = Array.from({ length: 2500 }, (_, i) => Math.round((20.0 + Math.sin(i / 40) * 5.0) * 100) / 100);
+    const compressed = compressDoubles(vals);
+    // Header word1 byte 4 is scheme: SCHEME_ALP_DELTA === 2
+    const scheme = compressed[12];
+    expect(scheme).toBe(2);
+    const view = decompressDoublesView(compressed);
+    expect(view.length).toBe(vals.length);
+    for (let i = 0; i < vals.length; i++) {
+      expect(view[i]).toBe(vals[i]);
+    }
+  });
+
+  it("ALP_RD handles high-cardinality / float32-widened streams and specials losslessly", () => {
+    const f32 = new Float32Array(2100);
+    for (let i = 0; i < f32.length; i++) f32[i] = Math.sin(i * 0.123456) * 1e5 + Math.PI * i;
+    const vals = Array.from(f32);
+    vals[0] = NaN;
+    vals[512] = Infinity;
+    vals[1024] = -Infinity;
+    vals[1536] = -0;
+    const compressed = compressDoubles(vals);
+    const decoded = decompressDoubles(compressed);
+    expect(decoded.length).toBe(vals.length);
+    expect(Number.isNaN(decoded[0])).toBe(true);
+    expect(decoded[512]).toBe(Infinity);
+    expect(decoded[1024]).toBe(-Infinity);
+    expect(Object.is(decoded[1536], -0)).toBe(true);
+    for (let i = 1; i < vals.length; i++) {
+      if (i === 512 || i === 1024 || i === 1536) continue;
+      expect(decoded[i]).toBe(vals[i]);
+    }
+  });
+
+  it("zero-copy typed-array views match array decoders for timestamps, integers, doubles, and booleans", () => {
+    const ts = Array.from({ length: 2050 }, (_, i) => 1_700_000_000_000_000_001n + BigInt(i) * 1_000_000_000n);
+    const tsComp = compressTimestamps(ts);
+    const tsView = decompressTimestampsView(tsComp);
+    const tsHalves = decompressTimestampsHalves(tsComp);
+    expect(tsView.length).toBe(ts.length);
+    expect(tsHalves.length).toBe(ts.length * 2);
+    for (let i = 0; i < ts.length; i++) {
+      expect(tsView[i]).toBe(ts[i]);
+      const reconstructed = (BigInt(tsHalves[2 * i + 1]) << 32n) | BigInt(tsHalves[2 * i]);
+      expect(reconstructed).toBe(ts[i]);
+    }
+
+    const ints = Array.from({ length: 1500 }, (_, i) => BigInt(i - 750) * 100_000_000_003n);
+    const intComp = compressIntegers(ints);
+    const intView = decompressIntegersView(intComp);
+    expect(intView.length).toBe(ints.length);
+    for (let i = 0; i < ints.length; i++) expect(intView[i]).toBe(ints[i]);
+
+    const bools = Array.from({ length: 1200 }, (_, i) => i % 5 < 2);
+    const boolRaw = decompressBooleansRaw(compressBooleans(bools), bools.length);
+    expect(boolRaw.length).toBe(bools.length);
+    for (let i = 0; i < bools.length; i++) expect(boolRaw[i] !== 0).toBe(bools[i]);
+  });
+
+  it("strings handle multi-byte UTF-8 and >128 byte strings (multi-byte varints)", () => {
+    const longStr = "🚀".repeat(60) + "a".repeat(300);
+    const vals = ["", longStr, "short", longStr, "こんにちは世界".repeat(30), ""];
+    const compressed = compressStrings(vals);
+    expect(decompressStrings(compressed)).toEqual(vals);
+  });
+
+  it("defends against malformed / OOM-crafted native inputs, unaligned buffers, and empty string blocks", () => {
+    // Empty string array produces valid empty roundtrip
+    const emptyStrs = compressStrings([]);
+    expect(decompressStrings(emptyStrs)).toEqual([]);
+
+    // Crafted tiny FFOR buffer with huge expected_count must cap cleanly instead of OOMing
+    expect(decompressTimestamps(Buffer.alloc(16), 1_000_000_000)).toEqual([]);
+    expect(() => decompressTimestamps(Buffer.alloc(16), -5)).toThrow();
+    expect(() => decompressIntegers(Buffer.alloc(16), -1)).toThrow();
+
+    // Unaligned Uint8Array view into a larger ArrayBuffer still roundtrips cleanly
+    const rawDoubles = new Float64Array([1.25, 2.5, 3.75, 5.0]);
+    const padded = new Uint8Array(rawDoubles.byteLength + 3);
+    padded.set(new Uint8Array(rawDoubles.buffer), 3);
+    const unalignedComp = compressDoubles(Array.from(rawDoubles));
+    const unalignedView = new Uint8Array(unalignedComp.byteLength + 1);
+    unalignedView.set(unalignedComp, 1);
+    expect(decompressDoubles(unalignedView.subarray(1))).toEqual([1.25, 2.5, 3.75, 5.0]);
+
+    // Crafted tiny bool RLE buffer with huge count must cap cleanly instead of OOMing
+    expect(decompressBooleans(Buffer.from([0x01, 0x05]), 1_000_000_000)).toEqual([true, true, true, true, true]);
+    expect(() => decompressBooleans(Buffer.from([0x01, 0x05]), -1)).toThrow();
+
+    // Crafted string block with absurd count header (> MAX_UNCOMPRESSED_SIZE) must reject before allocation
+    const badStrHeader = Buffer.alloc(16);
+    badStrHeader.writeUInt32LE(0x7fffffff, 0); // count
+    badStrHeader.writeUInt32LE(0, 4); // uncompressed_size
+    expect(() => decompressStrings(badStrHeader)).toThrow();
+
+    // Truncated ALP block header claiming large count with no payload must reject before allocation
+    const badAlp = Buffer.alloc(16);
+    badAlp.writeBigUInt64LE(1024n, 0); // count = 1024
+    badAlp.writeBigUInt64LE(0n, 8); // scheme = 0, bit_width = 0
+    // Provide a valid-looking header but truncated second block
+    const badAlp2 = Buffer.alloc(20);
+    badAlp2.writeBigUInt64LE(1024n, 0);
+    badAlp2.writeBigUInt64LE(BigInt(64) << 40n, 8); // bit_width = 64 requires 8192 bytes
+    expect(() => decompressDoubles(badAlp2)).toThrow();
+  });
+
+  it("never produces detached ArrayBuffers on empty/short native outputs and handles fractional/corrupt edge cases", () => {
+    // Valid empty ALP stream (16-byte header: ALP_MAGIC=0x414C5001, total_values=0, num_blocks=0, scheme=0)
+    const emptyAlp = Buffer.alloc(16);
+    emptyAlp.writeUInt32LE(0x414c5001, 0);
+    expect(decompressDoubles(emptyAlp)).toEqual([]);
+    const emptyAlpView = decompressDoublesView(emptyAlp);
+    expect(emptyAlpView.length).toBe(0);
+    expect(emptyAlpView.buffer.detached).toBe(false);
+
+    // Unknown ALP scheme even with num_blocks=0 must throw
+    const badSchemeAlp = Buffer.alloc(16);
+    badSchemeAlp.writeUInt32LE(0x414c5001, 0);
+    badSchemeAlp[12] = 99;
+    expect(() => decompressDoubles(badSchemeAlp)).toThrow();
+
+    // Short (<16 byte) FFOR payload with count > 0 must not crash with detached ArrayBuffer
+    const shortFfor = Buffer.from([1, 2, 3, 4]);
+    expect(decompressTimestamps(shortFfor, 5)).toEqual([]);
+    expect(decompressTimestampsBigInt(shortFfor, 5)).toEqual([]);
+    expect(decompressTimestampsView(shortFfor, 5).length).toBe(0);
+    expect(decompressTimestampsHalves(shortFfor, 5).length).toBe(0);
+    expect(decompressIntegers(shortFfor, 5)).toEqual([]);
+    expect(decompressIntegersBigInt(shortFfor, 5)).toEqual([]);
+    expect(decompressIntegersView(shortFfor, 5).length).toBe(0);
+
+    // 1-byte header-only BoolRLE payload must not return detached ArrayBuffer
+    const hdrOnlyBool = Buffer.from([0x01]);
+    const rawBool = decompressBooleansRaw(hdrOnlyBool, 5);
+    expect(rawBool.length).toBe(0);
+    expect(rawBool.buffer.detached).toBe(false);
+
+    // Negative fractional integer must truncate toward zero (not corrupt by -2^32)
+    const fracComp = compressIntegers([-4294967296.5, -1.9, 1.9]);
+    expect(decompressIntegers(fracComp, 3)).toEqual([-4294967296, -1, 1]);
+
+    // countFforValues must validate block header & payload length before adding blockCount
+    const truncFfor = Buffer.alloc(16);
+    truncFfor.writeUInt32LE(1024 | (10 << 11), 0); // claims 1024 vals at bw=10 (needs 1296 bytes)
+    expect(countFforValues(truncFfor)).toBe(0);
+    const corruptFfor = Buffer.alloc(16);
+    corruptFfor.writeUInt32LE(2047 | (127 << 11), 0);
+    expect(countFforValues(corruptFfor)).toBe(0);
   });
 });

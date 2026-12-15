@@ -2,67 +2,121 @@ import * as protobuf from "protobufjs";
 import * as path from "path";
 
 let rootPromise: Promise<protobuf.Root> | null = null;
+let loadedRoot: protobuf.Root | null = null;
 
 function getRoot(): Promise<protobuf.Root> {
   if (!rootPromise) {
     const protoPath = path.resolve(__dirname, "..", "proto", "timestar.proto");
-    rootPromise = protobuf.load(protoPath);
+    rootPromise = protobuf
+      .load(protoPath)
+      .then((root) => {
+        loadedRoot = root;
+        return root;
+      })
+      .catch((err) => {
+        rootPromise = null;
+        throw err;
+      });
   }
   return rootPromise;
 }
 
-async function getType(name: string): Promise<protobuf.Type> {
-  const root = await getRoot();
-  return root.lookupType(`timestar_pb.${name}`);
-}
-
-// [M7 fix] Removed dead makeCodec/ProtoCodec — only async codecs are used.
-
 export interface AsyncProtoCodec<T = unknown> {
   encode(message: T): Promise<Uint8Array>;
   decode(buffer: Uint8Array): Promise<T>;
+  /** Synchronous fast path available once init() has resolved. */
+  encodeSync(message: T): Uint8Array;
+  /** Synchronous fast path available once init() has resolved. */
+  decodeSync(buffer: Uint8Array): T;
+  /** Synchronous decode preserving exact 64-bit integer values as decimal strings. */
+  decodeSyncPrecise(buffer: Uint8Array): T;
 }
 
-function makeAsyncCodec<T = unknown>(typeName: string): AsyncProtoCodec<T> {
+const DECODE_OPTIONS: protobuf.IConversionOptions = {
+  longs: Number,
+  defaults: true,
+  arrays: true,
+  objects: true,
+};
+
+const DECODE_PRECISE_OPTIONS: protobuf.IConversionOptions = {
+  longs: String,
+  defaults: true,
+  arrays: true,
+  objects: true,
+};
+
+function makeCodec<T = unknown>(typeName: string): AsyncProtoCodec<T> {
+  let cachedType: protobuf.Type | null = null;
   let typePromise: Promise<protobuf.Type> | null = null;
-  const getTypeOnce = () => {
-    if (!typePromise) typePromise = getType(typeName);
+
+  const lookupSync = (): protobuf.Type | null => {
+    if (cachedType) return cachedType;
+    if (loadedRoot) {
+      cachedType = loadedRoot.lookupType(`timestar_pb.${typeName}`);
+      return cachedType;
+    }
+    return null;
+  };
+
+  const getTypeOnce = (): Promise<protobuf.Type> => {
+    if (cachedType) return Promise.resolve(cachedType);
+    if (!typePromise) {
+      typePromise = getRoot()
+        .then((root) => {
+          cachedType = root.lookupType(`timestar_pb.${typeName}`);
+          return cachedType;
+        })
+        .catch((err) => {
+          typePromise = null;
+          throw err;
+        });
+    }
     return typePromise;
   };
-  getTypeOnce();
 
   return {
+    encodeSync(message: T): Uint8Array {
+      const type = lookupSync();
+      if (!type) {
+        throw new Error(`Protobuf codec ${typeName} not initialized — call init() first`);
+      }
+      return type.encode(message as Record<string, unknown>).finish();
+    },
+    decodeSync(buffer: Uint8Array): T {
+      const type = lookupSync();
+      if (!type) {
+        throw new Error(`Protobuf codec ${typeName} not initialized — call init() first`);
+      }
+      const decoded = type.decode(buffer);
+      return type.toObject(decoded, DECODE_OPTIONS) as T;
+    },
+    decodeSyncPrecise(buffer: Uint8Array): T {
+      const type = lookupSync();
+      if (!type) {
+        throw new Error(`Protobuf codec ${typeName} not initialized — call init() first`);
+      }
+      const decoded = type.decode(buffer);
+      return type.toObject(decoded, DECODE_PRECISE_OPTIONS) as T;
+    },
     async encode(message: T): Promise<Uint8Array> {
-      const type = await getTypeOnce();
-      // [W1] Encode the plain object directly. type.create() walks the whole
-      // tree building Message instances only to feed them to the same encoder,
-      // which accepts plain objects — and proto3 encoding skips absent fields
-      // either way, so no create()-applied defaults are relied upon.
+      const type = lookupSync() ?? (await getTypeOnce());
       return type.encode(message as Record<string, unknown>).finish();
     },
     async decode(buffer: Uint8Array): Promise<T> {
-      const type = await getTypeOnce();
+      const type = lookupSync() ?? (await getTypeOnce());
       const decoded = type.decode(buffer);
-      return type.toObject(decoded, {
-        longs: Number,
-        defaults: true,
-        arrays: true,
-        objects: true,
-      }) as T;
+      return type.toObject(decoded, DECODE_OPTIONS) as T;
     },
   };
 }
 
-// Proto message interfaces (wire format — snake_case matching proto field names)
-// These differ from the user-facing types in types.ts
+// Proto message interfaces (camelCase as decoded by protobufjs)
 
 export interface ProtoWriteField {
   doubleValues?: { values?: number[]; compressedAlp?: Uint8Array };
   boolValues?: { values?: boolean[]; compressedRle?: Uint8Array };
   stringValues?: { values?: string[]; compressedZstd?: Uint8Array; count?: number };
-  // int64 wire values: protobufjs encodes decimal strings via Long with full
-  // 64-bit precision — used for bigint inputs beyond 2^53. Bare bigint is NOT
-  // accepted by protobufjs (silently encodes 0), hence string.
   int64Values?: { values?: Array<number | string | Long>; compressedFfor?: Uint8Array };
 }
 
@@ -87,7 +141,6 @@ export interface ProtoWriteResponse {
 
 export interface ProtoQueryRequest {
   query: string;
-  // Decimal strings are accepted for exact uint64 encoding of bigint inputs.
   startTime?: number | string;
   endTime?: number | string;
   aggregationInterval?: string;
@@ -134,8 +187,8 @@ export interface ProtoDeleteRequest {
   tags?: Record<string, string>;
   field?: string;
   fields?: string[];
-  startTime?: number;
-  endTime?: number;
+  startTime?: number | string;
+  endTime?: number | string;
 }
 
 export interface ProtoBatchDeleteRequest {
@@ -208,14 +261,20 @@ export interface ProtoCardinalityResponse {
   tagCardinalities: ProtoTagCardinality[];
 }
 
+export interface ProtoDownsamplePolicy {
+  after: string;
+  afterNanos?: number;
+  interval: string;
+  intervalNanos?: number;
+  method: string;
+  fieldMethods?: Record<string, string>;
+}
+
 export interface ProtoRetentionPutRequest {
   measurement: string;
   ttl: string;
-  downsample?: {
-    after: string;
-    interval: string;
-    method: string;
-  };
+  downsample?: ProtoDownsamplePolicy;
+  downsampleTiers?: ProtoDownsamplePolicy[];
 }
 
 export interface ProtoRetentionGetRequest {
@@ -228,13 +287,8 @@ export interface ProtoRetentionGetResponse {
     measurement: string;
     ttl: string;
     ttlNanos: number;
-    downsample?: {
-      after: string;
-      afterNanos: number;
-      interval: string;
-      intervalNanos: number;
-      method: string;
-    };
+    downsample?: ProtoDownsamplePolicy;
+    downsampleTiers?: ProtoDownsamplePolicy[];
   };
 }
 
@@ -246,7 +300,7 @@ export interface ProtoSubscribeRequest {
   query?: string;
   queries?: Array<{ query: string; label: string }>;
   formula?: string;
-  startTime?: number;
+  startTime?: number | string;
   backfill?: boolean;
   aggregationInterval?: string;
 }
@@ -275,9 +329,18 @@ export interface ProtoDerivedSubQuery {
 export interface ProtoDerivedQueryRequest {
   queries: ProtoDerivedSubQuery[];
   formula: string;
-  startTime?: number;
-  endTime?: number;
+  startTime?: number | string;
+  endTime?: number | string;
   aggregationInterval?: string;
+  multiSeries?: boolean;
+}
+
+export interface ProtoDerivedSeries {
+  groupTags: string[];
+  timestamps: number[];
+  values: number[];
+  compressedTimestamps?: Uint8Array;
+  compressedValues?: Uint8Array;
 }
 
 export interface ProtoDerivedQueryResponse {
@@ -290,22 +353,24 @@ export interface ProtoDerivedQueryResponse {
     executionTimeMs: number;
     subQueriesExecuted: number;
     pointsDroppedDueToAlignment: number;
+    groupCount?: number;
   };
   errorCode: string;
   errorMessage: string;
-  compressedTimestamps?: Uint8Array;  // FFOR compressed (server sends these to protobuf clients)
-  compressedValues?: Uint8Array;      // ALP compressed
+  compressedTimestamps?: Uint8Array;
+  compressedValues?: Uint8Array;
+  series?: ProtoDerivedSeries[];
 }
 
 export interface ProtoAnomalyResponse {
   status: string;
   times: number[];
-  compressedTimes?: Uint8Array;  // FFOR compressed
+  compressedTimes?: Uint8Array;
   series: Array<{
     piece: string;
     groupTags: string[];
     values: number[];
-    compressedValues?: Uint8Array;  // ALP compressed
+    compressedValues?: Uint8Array;
     alertValue: number;
     hasAlert: boolean;
   }>;
@@ -316,6 +381,7 @@ export interface ProtoAnomalyResponse {
     anomalyCount: number;
     totalPoints: number;
     executionTimeMs: number;
+    declinedSeriesCount?: number;
   };
   errorMessage: string;
 }
@@ -323,13 +389,13 @@ export interface ProtoAnomalyResponse {
 export interface ProtoForecastResponse {
   status: string;
   times: number[];
-  compressedTimes?: Uint8Array;  // FFOR compressed
+  compressedTimes?: Uint8Array;
   forecastStartIndex: number;
   series: Array<{
     piece: string;
     groupTags: string[];
     values: number[];
-    compressedValues?: Uint8Array;  // ALP compressed
+    compressedValues?: Uint8Array;
   }>;
   statistics: {
     algorithm: string;
@@ -343,6 +409,7 @@ export interface ProtoForecastResponse {
     forecastPoints: number;
     seriesCount: number;
     executionTimeMs: number;
+    declinedSeriesCount?: number;
   };
   errorMessage: string;
 }
@@ -353,41 +420,40 @@ export interface ProtoHealthResponse {
 
 type Long = number;
 
-// Codecs for all message types
 export const codecs = {
   // Write
-  WriteRequest: makeAsyncCodec<ProtoWriteRequest>("WriteRequest"),
-  WriteResponse: makeAsyncCodec<ProtoWriteResponse>("WriteResponse"),
+  WriteRequest: makeCodec<ProtoWriteRequest>("WriteRequest"),
+  WriteResponse: makeCodec<ProtoWriteResponse>("WriteResponse"),
 
   // Query
-  QueryRequest: makeAsyncCodec<ProtoQueryRequest>("QueryRequest"),
-  QueryResponse: makeAsyncCodec<ProtoQueryResponse>("QueryResponse"),
+  QueryRequest: makeCodec<ProtoQueryRequest>("QueryRequest"),
+  QueryResponse: makeCodec<ProtoQueryResponse>("QueryResponse"),
 
   // Delete
-  DeleteRequest: makeAsyncCodec<ProtoDeleteRequest>("DeleteRequest"),
-  BatchDeleteRequest: makeAsyncCodec<ProtoBatchDeleteRequest>("BatchDeleteRequest"),
-  DeleteResponse: makeAsyncCodec<ProtoDeleteResponse>("DeleteResponse"),
+  DeleteRequest: makeCodec<ProtoDeleteRequest>("DeleteRequest"),
+  BatchDeleteRequest: makeCodec<ProtoBatchDeleteRequest>("BatchDeleteRequest"),
+  DeleteResponse: makeCodec<ProtoDeleteResponse>("DeleteResponse"),
 
   // Metadata
-  MeasurementsRequest: makeAsyncCodec<ProtoMeasurementsRequest>("MeasurementsRequest"),
-  MeasurementsResponse: makeAsyncCodec<ProtoMeasurementsResponse>("MeasurementsResponse"),
-  TagsRequest: makeAsyncCodec<ProtoTagsRequest>("TagsRequest"),
-  TagsResponse: makeAsyncCodec<ProtoTagsResponse>("TagsResponse"),
-  FieldsRequest: makeAsyncCodec<ProtoFieldsRequest>("FieldsRequest"),
-  FieldsResponse: makeAsyncCodec<ProtoFieldsResponse>("FieldsResponse"),
-  CardinalityRequest: makeAsyncCodec<ProtoCardinalityRequest>("CardinalityRequest"),
-  CardinalityResponse: makeAsyncCodec<ProtoCardinalityResponse>("CardinalityResponse"),
+  MeasurementsRequest: makeCodec<ProtoMeasurementsRequest>("MeasurementsRequest"),
+  MeasurementsResponse: makeCodec<ProtoMeasurementsResponse>("MeasurementsResponse"),
+  TagsRequest: makeCodec<ProtoTagsRequest>("TagsRequest"),
+  TagsResponse: makeCodec<ProtoTagsResponse>("TagsResponse"),
+  FieldsRequest: makeCodec<ProtoFieldsRequest>("FieldsRequest"),
+  FieldsResponse: makeCodec<ProtoFieldsResponse>("FieldsResponse"),
+  CardinalityRequest: makeCodec<ProtoCardinalityRequest>("CardinalityRequest"),
+  CardinalityResponse: makeCodec<ProtoCardinalityResponse>("CardinalityResponse"),
 
   // Retention
-  RetentionPutRequest: makeAsyncCodec<ProtoRetentionPutRequest>("RetentionPutRequest"),
-  RetentionGetRequest: makeAsyncCodec<ProtoRetentionGetRequest>("RetentionGetRequest"),
-  RetentionGetResponse: makeAsyncCodec<ProtoRetentionGetResponse>("RetentionGetResponse"),
-  RetentionDeleteRequest: makeAsyncCodec<ProtoRetentionDeleteRequest>("RetentionDeleteRequest"),
+  RetentionPutRequest: makeCodec<ProtoRetentionPutRequest>("RetentionPutRequest"),
+  RetentionGetRequest: makeCodec<ProtoRetentionGetRequest>("RetentionGetRequest"),
+  RetentionGetResponse: makeCodec<ProtoRetentionGetResponse>("RetentionGetResponse"),
+  RetentionDeleteRequest: makeCodec<ProtoRetentionDeleteRequest>("RetentionDeleteRequest"),
 
   // Streaming
-  SubscribeRequest: makeAsyncCodec<ProtoSubscribeRequest>("SubscribeRequest"),
-  SubscriptionsResponse: makeAsyncCodec<ProtoSubscriptionsResponse>("SubscriptionsResponse"),
-  StreamingBatch: makeAsyncCodec<{
+  SubscribeRequest: makeCodec<ProtoSubscribeRequest>("SubscribeRequest"),
+  SubscriptionsResponse: makeCodec<ProtoSubscriptionsResponse>("SubscriptionsResponse"),
+  StreamingBatch: makeCodec<{
     points: Array<{
       measurement: string;
       field: string;
@@ -402,20 +468,25 @@ export const codecs = {
   }>("StreamingBatch"),
 
   // Derived
-  DerivedQueryRequest: makeAsyncCodec<ProtoDerivedQueryRequest>("DerivedQueryRequest"),
-  DerivedQueryResponse: makeAsyncCodec<ProtoDerivedQueryResponse>("DerivedQueryResponse"),
+  DerivedQueryRequest: makeCodec<ProtoDerivedQueryRequest>("DerivedQueryRequest"),
+  DerivedQueryResponse: makeCodec<ProtoDerivedQueryResponse>("DerivedQueryResponse"),
 
   // Anomaly / Forecast
-  AnomalyResponse: makeAsyncCodec<ProtoAnomalyResponse>("AnomalyResponse"),
-  ForecastResponse: makeAsyncCodec<ProtoForecastResponse>("ForecastResponse"),
+  AnomalyResponse: makeCodec<ProtoAnomalyResponse>("AnomalyResponse"),
+  ForecastResponse: makeCodec<ProtoForecastResponse>("ForecastResponse"),
 
   // Health
-  HealthResponse: makeAsyncCodec<ProtoHealthResponse>("HealthResponse"),
-  StatusResponse: makeAsyncCodec<{ status: string; message: string; code: string }>("StatusResponse"),
-  Empty: makeAsyncCodec<Record<string, never>>("Empty"),
+  HealthResponse: makeCodec<ProtoHealthResponse>("HealthResponse"),
+  StatusResponse: makeCodec<{ status: string; message: string; code: string }>("StatusResponse"),
+  Empty: makeCodec<Record<string, never>>("Empty"),
 };
 
-/** Pre-load the proto file so subsequent encode/decode calls are fast. */
+/** Whether protobuf definitions have finished loading (enables sync codec path). */
+export function isInitialized(): boolean {
+  return loadedRoot !== null;
+}
+
+/** Pre-load the proto file so subsequent encode/decode calls are synchronous and fast. */
 export async function init(): Promise<void> {
   await getRoot();
 }

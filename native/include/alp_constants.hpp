@@ -1,5 +1,5 @@
 #pragma once
-// ALP constants — ported from tsdb/lib/encoding/alp/alp_constants.hpp
+// ALP constants — synced with timestar/lib/encoding/alp/alp_constants.hpp (v1.6.2)
 
 #include <array>
 #include <cstddef>
@@ -10,6 +10,7 @@ namespace alp {
 static constexpr uint32_t ALP_MAGIC = 0x414C5001;
 static constexpr size_t ALP_VECTOR_SIZE = 1024;
 static constexpr double ALP_RD_EXCEPTION_THRESHOLD = 0.50;
+static constexpr size_t ALP_SUSPECT_BITS_PER_VALUE = 48;
 static constexpr size_t ALP_SAMPLE_SIZE = 256;
 static constexpr uint8_t SCHEME_ALP = 0;
 static constexpr uint8_t SCHEME_ALP_RD = 1;

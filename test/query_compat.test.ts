@@ -2,64 +2,80 @@
 //
 // This client DEFAULTS to bucketAlignment="start" (it replaces a rollup.js
 // reader); the server's canonical default is "epoch". These tests pin the
-// wire payload the client actually sends (fetch stubbed, body decoded with
-// the real codec) so the default cannot silently regress in either direction.
+// wire payload the client actually sends (local mock HTTP server, body decoded
+// with the real codec) so the default cannot silently regress in either direction.
 
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, afterEach } from "vitest";
+import * as http from "http";
+import { AddressInfo } from "net";
 import { TimestarClient } from "../src/client";
-import { codecs } from "../src/proto";
+import { codecs, init as protoInit } from "../src/proto";
 
-// Minimal valid protobuf QueryResponse ("status" field only is fine — the
-// decoder tolerates an empty series list).
-async function emptyQueryResponse(): Promise<Uint8Array> {
-  return codecs.QueryResponse.encode({
-    status: "success",
-    series: [],
-    statistics: {
-      seriesCount: 0,
-      pointCount: 0,
-      failedSeriesCount: 0,
-      executionTimeMs: 0,
-      shardsQueried: [],
-      truncated: false,
-      truncationReason: "",
-    },
-    errorCode: "",
-    errorMessage: "",
-  } as any);
-}
+let server: http.Server;
+let port: number;
+let lastBody: Buffer | null = null;
+let emptyResponseBody: Buffer;
+
+beforeAll(async () => {
+  await protoInit();
+  emptyResponseBody = Buffer.from(
+    codecs.QueryResponse.encodeSync({
+      status: "success",
+      series: [],
+      statistics: {
+        seriesCount: 0,
+        pointCount: 0,
+        failedSeriesCount: 0,
+        executionTimeMs: 0,
+        shardsQueried: [],
+        truncated: false,
+        truncationReason: "",
+      },
+      errorCode: "",
+      errorMessage: "",
+    }),
+  );
+
+  server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      lastBody = Buffer.concat(chunks);
+      res.writeHead(200, { "Content-Type": "application/x-protobuf" });
+      res.end(emptyResponseBody);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  port = (server.address() as AddressInfo).port;
+
+  return async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+});
+
+afterEach(() => {
+  lastBody = null;
+});
 
 async function captureQueryPayload(
   clientOpts: ConstructorParameters<typeof TimestarClient>[0],
   queryOpts: Parameters<TimestarClient["query"]>[1],
 ): Promise<any> {
-  let captured: Uint8Array | null = null;
-  const responseBody = await emptyQueryResponse();
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_url: any, init: any) => {
-      captured = new Uint8Array(init.body);
-      return new Response(responseBody, {
-        status: 200,
-        headers: { "Content-Type": "application/protobuf" },
-      });
-    }),
-  );
-  const client = new TimestarClient(clientOpts);
-  await client.query("avg:m(v){}", queryOpts);
-  expect(captured).not.toBeNull();
-  return codecs.QueryRequest.decode(captured!);
+  lastBody = null;
+  const client = new TimestarClient({ host: "127.0.0.1", port, ...clientOpts });
+  try {
+    await client.query("avg:m(v){}", queryOpts);
+  } finally {
+    client.close();
+  }
+  expect(lastBody).not.toBeNull();
+  return codecs.QueryRequest.decode(lastBody!);
 }
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-});
 
 describe("query compat options (wire payload)", () => {
   it("defaults to start-aligned buckets and non-numeric booleans", async () => {
     const req = await captureQueryPayload({}, { startTime: 1, endTime: 2, aggregationInterval: "10s" });
     expect(req.bucketAlignment).toBe("start");
-    // proto3 default: absent/false — booleans stay non-numeric unless asked.
     expect(req.booleansAsNumeric ?? false).toBe(false);
   });
 

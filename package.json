@@ -1,7 +1,7 @@
 {
   "name": "timestar",
-  "version": "1.4.0",
-  "description": "Node.js client for the TimeStar time series database using protobuf binary protocol with native compression",
+  "version": "1.5.0",
+  "description": "Node.js client for TimeStar (time series + DocumentDB) with native compression and reboot-resilient transport",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
